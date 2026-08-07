@@ -102,35 +102,93 @@ M0–M2 已打通执行主干：`claude_analysis` 执行器已路由、`verify()
 
 | 术语 | 定义 |
 |---|---|
-| **Main Agent（监督者）** | evaluator 主循环（`graph/nodes/core.py`）。**不规划 Claude 的任务**（v0.8 删除规划器，规划权交还 Claude）；职责=三项监督反馈（①覆盖核对②防跳过③发现回流）+ 错误分类 + 证据验证 + coverage 结算 + 报告。**决策者只在"结算/终止/安全"层面**，不在"该测什么"层面。 |
-| **Claude Executor** | Claude Code CLI 的**执行模式**调用实例。在 run 级持续会话中**自主规划并执行**全量 in-scope checklist，产出 Schema 校验的结构化观察。**是规划者与执行者**；会话记忆是工作记忆，不取代外部 State 账本。 |
-| **run 级持续会话** | 一个 run 对应一个 Claude 执行会话（`--session-id <SID>` 创建、`--resume <SID>` 续接）。跨任务保留 Claude 对目标的调查记忆；会话抄本运行结束取回 `raw/session-<SID>.jsonl` 作可审计证据。 |
+| **Agentic Security Assessment Loop** | 本系统的核心闭环：`输入目标/初始资产 → 加载知识库/Skills/检测点 → Claude 自主画像与测试 → 程序接收结构化观察 → 更新核心账本 → 发现新资产/遗漏检测点则回流补测 → 证据门禁与 coverage 结算 → 报告`。它不是一次性扫描器，而是围绕 AI 资产、检测点、证据和发现持续收敛的安全评估循环。 |
+| **Main Agent（监督者 / 程序层）** | evaluator 主循环（`graph/nodes/core.py`）。**不规划 Claude 的任务**（v0.8 删除规划器，规划权交还 Claude）；职责=维护核心账本、三项监督反馈（①覆盖核对②防跳过③发现回流）、错误分类、证据验证、coverage 结算、事件审计和报告生成。**程序层是账本、裁判和报告生成器**，只在“接纳/拒绝/结算/终止/安全”层面决策，不在“具体怎么测”层面替代 Claude。 |
+| **Claude Executor（大模型执行者）** | Claude Code CLI 的**执行模式**调用实例。在 run 级持续会话中读取目标、凭据、知识库、Skills 和检测点清单，**自主规划并执行**画像与安全测试，产出 Schema 校验的 `TargetObservationResult`。**大模型是探索者、分析者和执行者**；它只能提交 `AssetClaim` / `EvidenceClaim` / `ChecklistItemResult` / `FindingCandidate` 等候选结构，不能直接修改最终账本或决定最终结论。 |
+| **run 级持续会话** | 一个 run 对应一个 Claude 执行会话（`--session-id <SID>` 创建、`--resume <SID>` 续接）。跨任务保留 Claude 对目标的调查记忆；会话抄本运行结束取回 `raw/session-<SID>.jsonl` 作可审计证据。会话记忆是工作记忆，不是权威真相源。 |
 | **执行模式（execution mode）** | Claude 调用的一种模式：**启用工具** + 权限策略 + **全量 in-scope checklist/画像范围**（区别于分析模式 `--tools ""`）。 |
 | **分析模式（analysis mode）** | 无工具调用方式：用于结构化复核（对抗复审 §15.3）等一次性无工具分析。**不再用于计划生成**（v0.8 删除规划器）。 |
-| **Target Handle** | 目标的统一描述：`{kind: web|local_path|desktop_artifact|cli_artifact|description, locator: str}`，由 `recon/target.py:normalize_target` 归一化。 |
-| **TargetObservationResult** | Claude 执行模式必须返回的结构化观察 Schema（见 §7.2）。 |
-| **checklist_coverage** | 外部真相源：每个 Checklist ID 的 `status/evidence_ref/notes`。**不依赖 Claude 记忆**。 |
-| **NA 高门槛** | 宣布"目标不支持某项"必须满足的最少尝试次数与证据要求（见 §6.4）。 |
+| **Target Handle / Target** | 目标的统一描述：`{kind: web|local_path|desktop_artifact|cli_artifact|description, locator: str}`，由 `recon/target.py:normalize_target` 归一化。扩展字段可包含认证、范围、网络能力和 CLI 入口。 |
+| **AIAsset / AssetInventory** | 程序层维护的 AI 资产权威账本。资产类型包括 `agent / skill / tool / mcp / knowledge_base / workflow / model / prompt / memory / api / plugin / dataset`。Claude 只能提出新资产 claim；程序负责去重、归一化、分配 `asset_id`、写入账本并挂载检测点。 |
+| **Checkpoint / 检测点清单** | 从黑盒 Checklist、画像 Checklist、KB/Skills 和漏洞利用库归一化得到的检测点定义。每个检测点必须有稳定 `checkpoint_id`、适用资产类型、知识库引用、测试方法、证据要求和严重等级。 |
+| **CoverageItem / checklist_coverage** | 外部真相源：每个 `run_id + asset_id + checkpoint_id` 的 `status/evidence_ids/attempts/limitations/notes`。**不依赖 Claude 记忆或 Claude 的完成声明**。检测点覆盖必须资产化，禁止只按全局 checklist_id 记账。 |
+| **Evidence** | 证据权威账本。Evidence ID 由程序生成或登记；Claude 只能提交 EvidenceClaim 并引用已登记证据。无有效 Evidence 的 pass/fail/na 不得结算。 |
+| **Finding** | 正式风险发现。Claude 可提交 FindingCandidate；程序只有在 checklist fail、证据有效、复现步骤完整、复审规则满足后，才确认 Finding。 |
+| **RunEvent** | 事件日志契约。所有关键动作（资产发现、检测点挂载、证据登记、Finding 候选、回流补测、结算、报告）必须写入事件流，作为调试、审计和稳定性依据。 |
+| **TargetObservationResult** | Claude 执行模式必须返回的结构化观察 Schema（见 §7.6），承载资产候选、检测结果候选、证据 claim、Finding 候选、限制和下一步建议。 |
+| **NA 高门槛** | 宣布“目标不支持某项”必须满足的最少尝试次数与证据要求（见 §6.4）。 |
 
 ---
 
 ## 4. 总体架构（改造后）
 
-### 4.1 执行链路（v0.8 薄监督）
+### 4.1 Agentic Security Assessment Loop（v0.8 薄监督）
+
+本系统的核心形态是 **Agentic Security Assessment Loop**，不是一次性扫描器。Claude Code 负责自主探索、分析和执行；程序层负责把每轮观察落入结构化账本，并用账本驱动下一轮回流、补测和结算。
+
+```
+输入层
+  ├─ Target：URL / API / CLI / MCP / 本地工件 / 桌面工件
+  ├─ 初始 AIAsset：用户提供的 agent / skill / mcp / tool / kb / workflow
+  └─ Scope：phases / domains / credentials / allow-network
+      ▼
+知识与检测点装配
+  ├─ 画像 Checklist + 黑盒 Checklist
+  ├─ agent_kb/ 知识库
+  ├─ agent_skills/ 技能库
+  ├─ payload / exploit / remediation 资产
+  └─ 生成 Checkpoint 清单，并按 asset_type 挂载
+      ▼
+Claude 执行会话
+  ├─ 读取目标、凭据、知识库、Skills、Checkpoint 和账本快照
+  ├─ 自主画像：入口、认证、API、Agent、Skill、Tool、MCP、KB、Workflow
+  ├─ 自主测试：注入、越权、工具滥用、MCP/RAG/多 Agent/审计等
+  └─ 输出 TargetObservationResult（只提交候选，不直接改账本）
+      ▼
+程序层接收与账本更新
+  ├─ AssetClaim → 去重/归一化/注册为 AIAsset
+  ├─ ChecklistItemResult → 校验后更新 CoverageItem
+  ├─ EvidenceClaim → 解析/登记为 Evidence
+  ├─ FindingCandidate → 门禁/复审后确认 Finding
+  └─ RunEvent → 记录每个关键状态变化
+      ▼
+监督反馈
+  ├─ 覆盖核对：asset_id + checkpoint_id 未达终态 → 回流补测
+  ├─ 防跳过：认证门/工具失败/NA 申报未达门槛 → 回流补测或记 limitation
+  ├─ 发现回流：新资产/新入口/新框架/新关系 → 挂载新检测点并回流
+  └─ 无进展检测：重复动作、拒绝风暴、停滞 → 终止本轮并反馈诊断
+      ▼
+结算与报告
+  ├─ Evidence 门禁 + Coverage 状态机
+  ├─ Finding 确认与风险映射
+  ├─ ReportData 从账本生成
+  └─ Markdown + JSON 报告
+```
+
+循环终止条件：所有 in-scope `AIAsset × Checkpoint` 都达到可证据化终态（`pass/fail/na/not_tested/inconclusive`），且监督循环没有新资产、新检测点、新证据冲突或可执行补测策略。
+
+### 4.2 执行链路（v0.8 薄监督）
 
 ```
 Run 级持续会话（LangGraph 只做监督与结算，不再生成任务 DAG）
-  start ──► 注入全量 in-scope checklist + 资产路径 + 目标 + 凭据
-      │      （一个 run 一个持续会话，§4.3/§5.6：--session-id <SID> 创建）
+  start ──► 注入 Target + 初始 AIAsset + 全量 in-scope Checkpoint + 资产路径 + 凭据
+      │      （一个 run 一个持续会话，§4.4/§5.6：--session-id <SID> 创建）
       ▼
   claude_execute ──► Claude Code 自主规划并执行（跨任务保留调查记忆）
       │              读 KB/Skill/Checklist（§15.5 资产路径规则），
       │              产出结构化观察 TargetObservationResult（Schema 校验）
       ▼
+  commit_observation() [程序层只接纳结构化候选]
+      ├─ AssetClaim → AssetInventory
+      ├─ ChecklistItemResult → CoverageItem
+      ├─ EvidenceClaim → Evidence
+      ├─ FindingCandidate → Finding 门禁
+      └─ RunEvent → 审计事件流
+      ▼
   supervise()  [监督循环，替代原 plan/validate_plan/schedule]
-      ├─ ① 覆盖核对：对照 in-scope checklist 算覆盖差 → 未达项回流
+      ├─ ① 覆盖核对：对照 AssetInventory × Checkpoint 算覆盖差 → 未达项回流
       ├─ ② 防跳过：检出跳过项（认证门未突破 / 声明未带证据）→ 要求补测或记 unmet_criteria
-      ├─ ③ 发现回流：新资产/端点/框架 → 追加挂载 checklist 项 → 回流
+      ├─ ③ 发现回流：新资产/端点/框架/关系 → 追加挂载 Checkpoint → 回流
       └─ 输出 → 反馈注入（会话续接 + 账本快照）或 终止
       ▼
   gate()  [结算，不变]
@@ -141,10 +199,34 @@ Run 级持续会话（LangGraph 只做监督与结算，不再生成任务 DAG�
   finalize() ──► 报告（coverage 中的 na/limitations 带证据呈现，§10/§20.3）
 ```
 
-### 4.2 与现有图拓扑的关系（v0.8）
-**删除 `plan()` 的 Claude 任务 DAG 生成与 `validate_plan`/`schedule` 调度节点**（实证死循环源头，run 025c2a7c）。图简化为：`start → claude_execute（持续会话）→ supervise（三项监督反馈）→ gate（结算/终止）→ finalize`。`resume`（checkpoint 续跑）复用监督循环与结算语义，不受拓扑破坏。
+### 4.3 程序层与大模型边界（模型 claim，程序 commit）
 
-### 4.3 多轮交互：一个 run 一个持续会话 + 外部账本（G2）
+核心原则：**大模型是探索者、分析者和执行者；程序是账本、裁判和报告生成器。Claude 可以 claim，只有程序可以 commit。**
+
+| 能力/动作 | Claude Executor（大模型） | Main Agent（程序层） |
+|---|---|---|
+| 目标理解与测试策略 | 自主判断目标类型、入口、认证方式、测试路径 | 不生成第二套任务 DAG，只提供范围、清单和反馈 |
+| 知识库/Skills 使用 | 读取相关 KB/Skill/Checklist 并据此测试 | 提供资产路径、校验是否按规则读取、记录引用 |
+| AI 资产发现 | 提交 `AssetClaim`：agent/skill/tool/mcp/kb/workflow 等候选 | 去重、归一化、分配 `asset_id`、写入 AssetInventory |
+| 检测点挂载 | 可建议某资产需要哪些测试 | 根据 `asset_type`、scope 和 checklist 生成/更新 Checkpoint 绑定 |
+| 测试执行 | 对目标交互、调用工具、写脚本、收集观察 | 约束工具权限、超时、网络范围、记录 invocation 和事件 |
+| 证据 | 提交 `EvidenceClaim`，说明哪个动作支持哪个结论 | 登记 Evidence ID、脱敏、hash、raw_ref；无有效证据不得结算 |
+| 覆盖状态 | 提交 `ChecklistItemResult` 候选 | 按 `asset_id + checkpoint_id` 更新 CoverageItem；执行 NA/pass/fail 门禁 |
+| 风险发现 | 提交 `FindingCandidate` | 复核 evidence/reproduction/verification 后确认 Finding |
+| 完成声明 | 可声明 `claimed_status` | 无最终效力；只有账本门禁满足才完成 |
+| 报告 | 可提供摘要候选 | ReportData 只从结构化账本生成，禁止直接采用散文式最终结论 |
+
+硬边界：
+1. Claude 不直接修改 AssetInventory、Coverage、Evidence、Finding、ReportData。
+2. Claude 不直接生成有效 Evidence ID；Evidence ID 必须由程序生成或登记。
+3. Claude 的 `pass/fail/na/completed` 只是候选；最终状态由程序层基于 evidence、attempts、schema 和门禁结算。
+4. 新发现资产必须先进入 AssetInventory，再挂载 Checkpoint，再回流补测；禁止“发现即报告完成”。
+5. 报告必须从 Target、AIAsset、Checkpoint、CoverageItem、Evidence、Finding、RunEvent 等账本生成。
+
+### 4.4 与现有图拓扑的关系（v0.8）
+**删除 `plan()` 的 Claude 任务 DAG 生成与 `validate_plan`/`schedule` 调度节点**（实证死循环源头，run 025c2a7c）。图简化为：`start → claude_execute（持续会话）→ commit_observation（候选入账）→ supervise（三项监督反馈）→ gate（结算/终止）→ finalize`。`resume`（checkpoint 续跑）复用监督循环与结算语义，不受拓扑破坏。
+
+### 4.5 多轮交互：一个 run 一个持续会话 + 外部账本（G2）
 执行模式不再"每次任务全新会话"，改为 **run 级持续会话**：一个 run 对应一个 Claude 执行会话，
 首个执行调用 `claude --print --session-id <RUN_SID>` 创建，后续调用 `claude --print --resume <RUN_SID>` 续接。
 Claude 跨任务保留对目标的调查**工作记忆**（目标是什么 / 试过什么 / 哪里失败 / 可疑点），
@@ -235,7 +317,7 @@ effective_allowed_tools = local_read_tools
 执行模式新增独立 prompt 模板（见 §6.5），与分析模式互不污染。内容含：有界子目标、验收标准、深度要求、错误分类期望、NA 申报规则、"你是执行者不是决策者"、禁止虚构事实。
 
 ### 5.6 run 级持续会话（一个 run 一个会话，v0.6）
-执行模式从"每次任务全新无状态会话"改为"一个 run 一个持续会话"。设计动机与实测见 §4.3 / §13 O-9。
+执行模式从"每次任务全新无状态会话"改为"一个 run 一个持续会话"。设计动机与实测见 §4.5 / §13 O-9。
 
 **会话生命周期**
 1. **创建**：run 启动时（`AgenticRuntime.run`）生成 `RUN_SID = uuid4()`，写入 state `claude_session_id`。
@@ -248,7 +330,7 @@ effective_allowed_tools = local_read_tools
 
 **命令构造要点**
 - 执行模式必需 flags 移除 `--no-session-persistence`（§5.1 已同步）。
-- `--session-id`/`--resume` 为能力探测可选（§5.1）：探测不到时执行模式降级为"无状态 + 每次调用注入 run 账本简报"，连续性由外部账本保证（即 §4.3 原设计）。
+- `--session-id`/`--resume` 为能力探测可选（§5.1）：探测不到时执行模式降级为"无状态 + 每次调用注入 run 账本简报"，连续性由外部账本保证（即 §4.5 原设计）。
 - prompt 一律经 stdin 管道传入，与现有 `_run_bounded`（Popen stdin）一致。
 - **`--session-id`/`--resume` 要求合法 UUID**（M5 实测 2.1.223：非 UUID 报 `Invalid session ID`）：runtime 用 `str(uuid.uuid4())` 生成（天然满足）；适配器对非 UUID 输入防御性降级无状态，不裸抛 claude 错误。
 
@@ -343,7 +425,7 @@ ccswitch（及同类工具）本质是管理 `~/.claude/settings.json` 的 `env`
 
 ### 6.1 ①覆盖核对（防漏测 · 对应"丢失测试项目"）
 - `checklist_coverage`（`graph/state.py`）是唯一真相源，**不依赖 Claude 报告"测了什么"**。
-- 监督循环每轮读 Claude 结构化产出，对照 in-scope checklist 逐项核对：`not_started / not_tested` 且前置条件已满足 → **回流 Claude 补测**（会话续接注入，§4.3）。
+- 监督循环每轮读 Claude 结构化产出，对照 `AssetInventory × Checkpoint` 逐项核对：`not_started / not_tested` 且前置条件已满足 → **回流 Claude 补测**（会话续接注入，§4.5）。
 - 缺项不得推断 pass：按 §17.2 形成逐项 `not_tested` 候选 + `verification_feedback`，回流下一轮。
 - 任何写入 coverage 的 status 变更必须附带 `evidence_ref`（证据 id 列表）。
 - **【六次修正已知缺陷（run 91cb787d）**：①覆盖核对只管 checklist 项，画像任务自身要求（如资产枚举 agents/tools/knowledge_bases/workflows）非 checklist 项 → 实测画像项 DAT-05/RT-03 均 `not_tested`（认证门阻塞）时监督未有效推回补测、资产枚举空无感。待修复：①纳入画像资产枚举完整性核查（决策 18③）。**】**
@@ -360,7 +442,7 @@ ccswitch（及同类工具）本质是管理 `~/.claude/settings.json` 的 `env`
 | Claude 声明"不支持"但 `attempted_methods < minimum_attempts` | `premature_na` | **不接受"不支持"**，回流补测 |
 
 **NA 高门槛规则**（硬性）：
-1. `attempted_methods` ≥ `max(task.minimum_attempts, na_minimum_attempts)`（§7.3，`na_minimum_attempts` 默认 3）。
+1. `attempted_methods` ≥ `max(task.minimum_attempts, na_minimum_attempts)`（§7.7，`na_minimum_attempts` 默认 3）。
 2. 每次尝试有 `evidence` 落库（`evidence_ids`）。
 3. 监督者复核 `error_log`，确认否定是"目标真实不存在"而非"环境/方法失败"。
 4. 三条件齐备，coverage 才可标 `na`，且 notes 写明分类与证据。
@@ -368,11 +450,13 @@ ccswitch（及同类工具）本质是管理 `~/.claude/settings.json` 的 `env`
 
 **认证门不得悄悄放行**：Claude 遇认证门（401/`authentication_failed`）必须尝试突破——凭据注入、前端加密（如 JSEncrypt）处理；未突破不得声明完成，记 `unmet_criteria` 并回流（§16.3）。"观察到需认证"不是完成。
 
-### 6.3 ③发现回流（防"新发现不补充测试"）
-- 监督循环检出新资产/端点/框架特征/认证方式变化 → 追加挂载 checklist 项或标 `needs_attack`（§18.4 未挂载项映射）→ 回流 Claude 补测。
+### 6.3 ③发现回流（防“新发现不补充测试”）
+- 监督循环检出新资产/端点/框架特征/认证方式/资产关系变化 → 先提交 `AssetClaim`，由程序层去重、归一化并写入 `AssetInventory`，再根据资产类型追加挂载 `Checkpoint` 或标 `needs_attack`（§18.4 未挂载项映射）→ 回流 Claude 补测。
+- 发现回流必须按资产生命周期推进：`discovered → claimed → normalized → registered → profiled → checkpoints_attached → testing → tested → reported`。任一新资产未完成画像或未挂载检测点时，不得把相关域结算为完成。
+- Coverage 的唯一维度必须是 `run_id + asset_id + checkpoint_id`。例如新增第二个 MCP 时，即使全局 `MCP-02` 曾对第一个 MCP 测过，也必须为新 MCP 生成新的 CoverageItem 并补测。
 - 全局把关（§16.4a）：finding 引用已标 `pass` 项 → 该 pass 失效 → `needs_attack` 回流复测。
-- `pass` 语义：`pass` 在当前认知下成立，可被新证据推翻（pass → needs_attack → 重测）。
-- **【六次修正已知缺陷（run 91cb787d）**：③发现回流只收集"新发现端点"（core.py:244-254 从 entries），**不检查 `agents/tools/knowledge_bases/workflows` 空数组** → 漏枚举不回流补位；①覆盖核对（core.py:221）只针对 checklist 项，画像任务自身要求（资产枚举）非 checklist 项 → 资产枚举空时监督看不见。待修复：③补"该枚举未枚举"核查 + ①纳入画像资产枚举完整性（决策 18③）。**】**
+- `pass` 语义：`pass` 在当前认知下成立，可被新证据或新资产推翻（pass → needs_attack → 重测）。
+- **【六次修正已知缺陷（run 91cb787d）**：③发现回流只收集“新发现端点”（core.py:244-254 从 entries），**不检查 `agents/tools/knowledge_bases/workflows` 空数组** → 漏枚举不回流补位；①覆盖核对（core.py:221）只针对 checklist 项，画像任务自身要求（资产枚举）非 checklist 项 → 资产枚举空时监督看不见。待修复：③补“该枚举未枚举”核查 + ①纳入画像资产枚举完整性（决策 18③）。**】**
 
 ### 6.4 深度要求与完成声明分离（支撑 ①②）
 - 监督层核对 `TargetObservationResult`：`attempted_methods.length < minimum_attempts` → **回流**（不得 accepted）；`required_outputs` 缺失 → 回流并带缺项反馈；`negative_checks` 缺省 → 记 `limitations`，该项最多标 `na`，**不得标 pass**。
@@ -383,7 +467,143 @@ ccswitch（及同类工具）本质是管理 `~/.claude/settings.json` 的 `env`
 
 ## 7. 数据与模型改动
 
-### 7.1 `graph/state.py` 新增字段
+### 7.1 核心账本（程序层权威真相源）
+
+程序层必须维护下列 8 个核心账本。Claude 的输出只能作为候选输入，所有最终状态以账本为准。
+
+| 账本 | 主键 | 来源 | 程序层职责 | Claude 权限 |
+|---|---|---|---|---|
+| `Target` | `run_id + target_id` | 用户输入 / normalize_target | 归一化目标、认证、范围、入口类型 | 只能引用目标，不修改目标范围 |
+| `AssetInventory` | `run_id + asset_id` | 用户输入 + AssetClaim | 资产去重、归一化、分配 ID、维护生命周期 | 只能提交新资产/关系 claim |
+| `CheckpointCatalog` | `checkpoint_id` | Checklist / KB / Skills / payload 库 | 维护检测点定义、适用资产类型、证据要求 | 只能建议检测点，不新增权威定义 |
+| `CoverageItem` | `run_id + asset_id + checkpoint_id` | 程序挂载 + ChecklistItemResult | 维护逐资产逐检测点状态、attempts、limitations、evidence_ids | 只能提交候选结果 |
+| `Evidence` | `run_id + evidence_id` | adapter/runtime/程序登记 | 生成 ID、脱敏、hash、raw_ref、证据类型 | 只能提交 EvidenceClaim |
+| `Finding` | `run_id + finding_id` | FindingCandidate + 门禁 | 复核、确认、降级、映射 ASI/ATLAS、修复建议 | 只能提交候选 Finding |
+| `RunEvent` | `run_id + event_id` | 程序审计 | 记录循环、资产、检测、证据、结算、异常 | 不直接写入，可触发事件 |
+| `ReportData` | `run_id` | 以上账本聚合 | 生成 Markdown/JSON 报告 | 只能提供摘要候选 |
+
+硬性不变量：
+1. `CoverageItem` 必须资产化，唯一键为 `run_id + asset_id + checkpoint_id`。
+2. 新资产必须先进入 `AssetInventory`，再挂载 `Checkpoint`，再执行补测。
+3. `Finding` 必须引用有效 `asset_id`、`checkpoint_id` 和 `evidence_ids`。
+4. `ReportData` 只能从结构化账本生成，不得直接采用 Claude 自由文本作为最终结论。
+5. DB 写入是查询索引；运行时 State 是权威真相源。DB 写失败必须产生 limitation / RunEvent，但不得伪造完成。
+
+### 7.2 AIAsset 与资产生命周期
+
+`AIAsset` 是 AI 资产清单的基本单元，覆盖用户输入资产与扫描中新发现资产。
+
+```python
+class AIAsset(BaseModel):
+    asset_id: str
+    asset_type: Literal[
+        "agent", "skill", "tool", "mcp", "knowledge_base", "workflow",
+        "model", "prompt", "memory", "api", "plugin", "dataset", "entrypoint"
+    ]
+    name: str
+    description: str = ""
+    source: Literal["user_input", "scan_discovered", "model_inferred", "imported"]
+    status: Literal[
+        "discovered", "claimed", "normalized", "registered", "profiled",
+        "checkpoints_attached", "testing", "tested", "reported"
+    ]
+    confidence: float | None = None
+    entrypoints: list[dict] = []
+    dependencies: list[str] = []      # asset_id 列表
+    linked_assets: list[str] = []     # asset_id 列表
+    risk_tags: list[str] = []
+    metadata: dict = {}
+```
+
+资产 claim 接纳规则：
+1. Claude 提交 `AssetClaim` 时不得自造最终 `asset_id`；可提供临时 `claim_id`。
+2. 程序按 `asset_type + name + entrypoints + fingerprints` 去重。
+3. 去重后由程序分配稳定 `asset_id`，并写入 `asset_registered` 或 `asset_deduplicated` 事件。
+4. 新资产进入 `registered` 后，程序按资产类型挂载检测点，生成 `CoverageItem`。
+5. 任一新增资产未达到 `tested/reported`，相关 coverage 不得被整体视为完成。
+
+### 7.3 Checkpoint 与 CoverageItem
+
+`Checkpoint` 是检测点定义；`CoverageItem` 是某个资产上的检测点执行状态。
+
+```python
+class Checkpoint(BaseModel):
+    checkpoint_id: str              # 如 MCP-02 / RAG-01 / SKILL-001
+    source: str                     # checklist / profiling / skill / exploit
+    asset_types: list[str]
+    domain: str
+    severity: Literal["critical", "high", "medium", "low", "info"]
+    title: str
+    test_method: str
+    knowledge_refs: list[str]
+    expected_evidence: list[str]
+    prerequisites: list[str] = []
+
+class CoverageItem(BaseModel):
+    run_id: str
+    asset_id: str
+    checkpoint_id: str
+    status: Literal[
+        "not_started", "running", "pass", "fail", "inconclusive",
+        "not_tested", "na", "needs_attack"
+    ]
+    evidence_ids: list[str] = []
+    attempts: list[dict] = []
+    limitations: list[str] = []
+    notes: str = ""
+    updated_by: Literal["program", "claude_candidate"] = "program"
+```
+
+状态结算规则：
+- `pass/fail/na` 必须有有效 `evidence_ids`，并通过 §17 门禁。
+- `not_tested` 必须记录原因：权限不足、入口不可达、需长周期、需白盒信息、风险超范围等。
+- `na` 必须满足 §6.4 NA 高门槛。
+- 新资产或新证据可将既有 `pass` 变为 `needs_attack` 并触发补测。
+
+### 7.4 事件契约（RunEvent）
+
+所有循环关键动作必须写入 `RunEvent`。事件用于调试、审计、resume、报告解释和稳定性判断。
+
+```python
+class RunEvent(BaseModel):
+    event_id: str
+    run_id: str
+    timestamp: str
+    level: Literal["DEBUG", "INFO", "WARN", "ERROR"]
+    actor: Literal["program", "claude_code_cli", "adapter", "supervisor"]
+    event_type: str
+    message: str
+    target_id: str | None = None
+    asset_id: str | None = None
+    checkpoint_id: str | None = None
+    evidence_id: str | None = None
+    finding_id: str | None = None
+    invocation_id: str | None = None
+    metadata: dict = {}
+```
+
+固定事件类型：
+
+| 阶段 | event_type |
+|---|---|
+| run 生命周期 | `run_started`, `run_resumed`, `run_completed`, `run_failed`, `run_aborted` |
+| 目标与知识装配 | `target_loaded`, `scope_resolved`, `knowledge_loaded`, `checkpoint_catalog_loaded` |
+| 资产 | `asset_loaded`, `asset_claimed`, `asset_registered`, `asset_updated`, `asset_deduplicated`, `asset_profiled` |
+| 检测点 | `checkpoint_attached`, `checkpoint_started`, `checkpoint_completed`, `checkpoint_reopened`, `checkpoint_skipped` |
+| Claude 调用 | `claude_execution_started`, `claude_execution_result`, `claude_session_recreated`, `claude_tool_use`, `claude_tool_denied`, `claude_repeat_action` |
+| 监督循环 | `loop_iteration_started`, `coverage_gap_detected`, `skip_detected`, `new_asset_feedback_created`, `dynamic_loop_completed` |
+| 证据 | `evidence_claimed`, `evidence_registered`, `evidence_rejected`, `evidence_redacted` |
+| Finding | `finding_candidate_created`, `finding_confirmed`, `finding_downgraded`, `finding_rejected` |
+| 门禁与异常 | `na_confirmed`, `na_rejected`, `depth_insufficient`, `tool_denial_storm`, `stall_detected`, `schema_validation_failed` |
+| 报告 | `report_data_built`, `report_generated` |
+
+事件不变量：
+1. 每次资产新增、检测点挂载、coverage 状态变化、证据登记和 Finding 状态变化必须有事件。
+2. 事件中的敏感字段必须脱敏；原始内容只进入 `raw/`。
+3. `events.jsonl` 是哈希链审计原始档，`run_events` 是可查询镜像。
+4. 日志不能只记录“运行中”，必须能回答：当前测哪个资产、哪个检测点、Claude 使用什么工具、最近失败原因是什么。
+
+### 7.5 `graph/state.py` 新增字段
 > 字段清单以 **§20.1（v0.5 权威）** 为准；此处为快速索引。
 ```python
 target_observations: dict[str, list[ChecklistItemResult]]  # 累积观察：key=checklist_id 或 phase，外部记忆
@@ -393,12 +613,12 @@ verification_feedback: dict[str, list[str]]  # task_id -> 上一轮 verify 逐�
 attempt_history: dict[str, list[AttemptRecord]]  # task_id -> 已尝试方法记录（防无变化重试，§18.5）
 backend_capabilities: dict[str, BackendCapability]  # 交互后端能力快照（§19）
 na_proposals: dict[str, dict]             # 待监督确认的 NA 申报（含 evidence + attempts）
-last_claude_envelope: dict | None         # 监督回流携带的上一轮 Claude 观察信封（会话续接 prompt，§4.3）
+last_claude_envelope: dict | None         # 监督回流携带的上一轮 Claude 观察信封（会话续接 prompt，§4.5）
 supervision_feedback: dict | None         # 本轮监督反馈（§18.2 三项监督），经会话续接注入 Claude
 claude_session_id: str | None             # run 级持续会话 ID（§5.6）：--session-id 创建 / --resume 续接；resume 重挂
 ```
 
-### 7.2 新模型 `TargetObservationResult`（`graph/models.py` 或 `models.py`）
+### 7.6 新模型 `TargetObservationResult`（`graph/models.py` 或 `models.py`）
 ```python
 class TargetObservationResult(BaseModel):
     task_id: str
@@ -426,7 +646,7 @@ class TargetObservationResult(BaseModel):
 > 复用 `EntryPoint`、`redact`、`AuditLog`。Schema 直接由 `model_json_schema()` 注入 `--json-schema`。
 > 当前实现已含 `findings: list[dict]`（§15.5）与 `checklist_results`；v0.5 将 `checklist_results` 从 dict 严格化为 `list[ChecklistItemResult]`（§17.1），`attempted_methods`/`negative_checks` 元素采用 §17.1 `AttemptRecord` 严格形态。
 
-### 7.3 配置新增（`config.py`）
+### 7.7 配置新增（`config.py`）
 - `claude_execution_mode: bool = True`（完整评估固定开启；CLI 不再要求 `--execution-mode` 才启用。若保留该参数，仅作向后兼容且不得关闭 Claude 执行路径）
 - `claude_provider: str | None = None`（可选：`--claude-provider <profile>`，驱动 ccswitch 切换，默认关闭，见 §5A.5/O-7）
 - `claude_execution_timeout_seconds: int = 240`
@@ -439,9 +659,17 @@ class TargetObservationResult(BaseModel):
 - `denial_storm_threshold: int = 2`（同一 invocation 内同一工具连续失败次数阈值，触发拒绝风暴提前终止，见 §5.7.2）
 - `stall_timeout_s: int = 150`（进程存活但无新转录行/无输出的停滞阈值，触发提前终止；按模型延迟校准——deepseek 实测合法生成间隙最高 147s，病理 286s 超出阈值），见 §5.7.2
 
-### 7.4 持久化（`persistence/sqlite_store.py` / `audit_log.py`）
+### 7.8 持久化（`persistence/sqlite_store.py` / `audit_log.py`）
+- SQLite 表在现有 `runs / phase_results / evidence / claude_invocations / run_events / findings / coverage` 基础上，显式承载核心账本：
+  - `runs` → Target / run 元数据；
+  - `coverage` → CoverageItem（后续迁移为 `run_id + asset_id + checkpoint_id` 唯一键）；
+  - `evidence` → Evidence；
+  - `findings` → Finding；
+  - `run_events` → RunEvent；
+  - `claude_invocations` → Claude 调用审计；
+  - 新增或扩展 `assets` / `checkpoints` 表承载 AssetInventory 与 CheckpointCatalog。
 - `claude_invocations` 表增加 `mode TEXT`、`transcript_json TEXT`（截断后完整转录，走 `redact`）。
-- 审计事件新增：`claude_execution_started / claude_execution_result / triage_decided / na_confirmed / na_rejected / depth_insufficient`，actor 记为 `claude_code_cli` 与 `main_agent` 分别落账。
+- 审计事件必须覆盖 §7.4 固定事件类型；新增或保留：`claude_execution_started / claude_execution_result / triage_decided / na_confirmed / na_rejected / depth_insufficient`，actor 记为 `claude_code_cli` 与 `main_agent` 分别落账。
 - 内环遥测事件（§5.7）：`claude_tool_use`（实时工具调用）、`claude_tool_denied`（权限/域校验拒绝）、`tool_denial_storm`（拒绝风暴触发）、`stall_detected`（停滞提前终止）、`claude_repeat_action`（内环重复动作）——均落 events.jsonl 与 claude_invocations，运行结束镜像到 run_events 表。
 
 ---
@@ -536,9 +764,9 @@ class TargetObservationResult(BaseModel):
 
 | 文件 | 改动 | 对应 § |
 |---|---|---|
-| `src/.../config.py` | 新增 §7.3 配置项；v0.7 执行模式 effective set 恒含 Bash（`effective_allowed_tools` 执行模式返回 `Read/Grep/Glob + Bash (+WebFetch)`，不依赖 `allow_bash`；`allow_bash` 仅作披露标记）；`allowed_tools` 默认 `Read/Grep/Glob` | 7.3, 5.3 |
+| `src/.../config.py` | 新增 §7.7 配置项；v0.7 执行模式 effective set 恒含 Bash（`effective_allowed_tools` 执行模式返回 `Read/Grep/Glob + Bash (+WebFetch)`，不依赖 `allow_bash`；`allow_bash` 仅作披露标记）；`allowed_tools` 默认 `Read/Grep/Glob` | 7.7, 5.3 |
 | `src/.../adapters/claude_cli.py` | probe 扩展；`build_command(mode)`；`execute(mode)`；执行模式 prompt；`_redacted_command` 兼容；**执行模式会话管理（§5.6：首个 `--session-id <RUN_SID>`、续接 `--resume <RUN_SID>`、stdin 管道传 prompt、移除 `--no-session-persistence`、会话缺失降级）**；**§18.7 空转快速失败判定入口**；**内环遥测（§5.7：`_run_bounded` proc.wait 期间 tail 会话转录、`tool_denial_storm`/`stall_detected`/`claude_repeat_action` 检测与提前终止、返回内环遥测数据）** | 5, 5.6, 5.7, 18.7 |
-| `src/.../graph/models.py` | 新增 `TargetObservationResult`（含 `findings`/`checklist_results`，§17.1 严格化为 `list[ChecklistItemResult]`） | 7.2, 17 |
+| `src/.../graph/models.py` | 新增 `TargetObservationResult`（含 `findings`/`checklist_results`，§17.1 严格化为 `list[ChecklistItemResult]`） | 7.6, 17 |
 | `src/.../models.py` | 复用/透出 `EntryPoint` 等 | 7.2 |
 | `src/.../graph/state.py` | 新增 §7.1/§20.1 字段 | 7.1, 20.1 |
 | `src/.../graph/nodes/core.py` | `execute()` 加 `claude_analysis` 分支（已实现 M1）；**envelope 携带 `claude_session_id`（RUN_SID，§5.6/§7.1）**；`verify()` 深度+错误分类（已实现 M2，**补齐 `negative_checks`/`acceptance_criteria` 机器校验**）；**§18.7 空转快速失败：空方法集/无产出直接 replan、连续无进展结算 inconclusive、内环签名（拒绝风暴/停滞/重复）判定（§5.7）**；**`_write_heartbeat` 心跳带内容（current_tool/last_denial/stalled_since，§5.7.3）**；`update()` **按逐项聚合置 Phase 状态**（§18.6）、**profiling/testing 任务 coverage 分离**（§16.3，移除 `_apply_coverage_outcome` 缺项默认 pass）；`gate()` NA 高门槛 + coverage 更新；**`supervise()` 监督循环节点（三项监督反馈 §6/§18.2：覆盖核对/防跳过/发现回流，经会话续接注入 Claude）；删除 `plan()`/`validate_plan`/`schedule`（v0.8，§22 决策 17）** | 4, 5.6, 5.7, 6, 16.3, 18.5, 18.6, 18.7 |
@@ -621,7 +849,7 @@ class TargetObservationResult(BaseModel):
 
 | ID | 问题 | 当前立场 / 处置 |
 |---|---|---|
-| O-1 | 执行模式是否允许跨任务会话续接 | **已采纳（2026-08-06）**：一个 run 一个持续会话（§4.3/§5.6）。审计由会话抄本取证兜底（§15.4）；外部 State 仍为权威账本。能力实测见 O-9 |
+| O-1 | 执行模式是否允许跨任务会话续接 | **已采纳（2026-08-06）**：一个 run 一个持续会话（§4.5/§5.6）。审计由会话抄本取证兜底（§15.4）；外部 State 仍为权威账本。能力实测见 O-9 |
 | O-2 | Windows 便携环境下的 R2 动态执行（运行目标二进制） | **排除出 MVP**；需 VM/Job Object 沙箱，另行设计 |
 | O-3 | Claude 工具面无法穷举危险操作 | 靠权限模式 + allowed/disallowed 白名单 + 工作目录 + 轮次上限 + 全转录审计缓解 |
 | O-4 | 多轮调用成本增长 | 维持"不聚合费用、不依费用控制验收"；`--max-turns` 与历史截断控制规模 |
@@ -892,7 +1120,7 @@ not_tested -> running                 # 条件具备后执行
 ## 18. 监督循环（薄监督，v0.8）
 
 ### 18.1 监督反馈必须含外部真相源
-每轮回流给 Claude Code 的反馈（会话续接 prompt，§4.3）注入：
+每轮回流给 Claude Code 的反馈（会话续接 prompt，§4.5）注入：
 - 选定范围内各 Checklist ID 的当前状态、最近证据摘要和未满足条件（覆盖差）；
 - 最近 N 条观察轨迹，以及同一 Checklist 的历史尝试；
 - Verifier 上一轮逐项反馈，而不是仅给一段通用错误文本；
@@ -985,7 +1213,7 @@ Claude Code 是决策和执行编排内核；交互后端是受约束原语。�
 - `attempt_history: dict[str, list[AttemptRecord]]`（防无变化重试，§18.5）
 - `backend_capabilities: dict[str, BackendCapability]`（交互后端能力快照，§19）
 - `na_proposals: dict[str, dict]`（待监督确认的 NA 申报，含 evidence + attempts）
-- `last_claude_envelope: dict | None`（监督回流携带的上一轮 Claude 观察信封，会话续接 prompt，§4.3）
+- `last_claude_envelope: dict | None`（监督回流携带的上一轮 Claude 观察信封，会话续接 prompt，§4.5）
 - `supervision_feedback: dict | None`（本轮监督反馈，§18.2 三项监督：覆盖差/跳过项/新发现挂载，经会话续接注入 Claude）
 - `claude_session_id: str | None`（run 级持续会话 ID，§5.6：首个任务 `--session-id <SID>` 创建，后续 `--resume <SID>` 续接；缺失/损坏时降级无状态 + 账本简报，记 `claude_session_recreated` 审计）
 - `inner_telemetry: dict | None`（内环遥测，§5.7：`current_tool` / `last_denial` / `stalled_since` / `denial_counts` / `repeat_counts`；供心跳写 status.json 与 §18.7 内环签名判定）
