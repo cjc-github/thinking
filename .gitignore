@@ -3,14 +3,27 @@ __pycache__/
 *.py[cod]
 *.pyo
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
 .venv/
 venv/
 .env
+
+# 包含本地目标和认证信息的配置
+src/configs/*.local.json
 
 # 运行输出
 report_run_*.md
 report_run_*.json
 events_*.log
+assessment_state.json
+*.state.json
 evidence/
 runs/
 

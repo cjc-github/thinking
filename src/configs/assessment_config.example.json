@@ -1,0 +1,51 @@
+{
+  "target_kind": "web",
+  "target_locator": "http://127.0.0.1:8080/",
+  "target_name": "AI资产管理平台",
+  "auth": {
+    "type": "username_password",
+    "username": "admin",
+    "password": "replace-me",
+    "login_url": "/api/auth/login",
+    "login_method": "POST",
+    "request_format": "json",
+    "username_field": "username",
+    "password_field": "password",
+    "token_field": "accessToken",
+    "token_type_field": "tokenType",
+    "expires_in_field": "expiresIn",
+    "verify_url": "/api/auth/me",
+    "verify_method": "GET",
+    "verify_header": "Authorization",
+    "verify_scheme": "Bearer"
+  },
+  "enabled_stages": [
+    "target_type_detection",
+    "login_entry_discovery",
+    "ai_profile_detection",
+    "security_testing",
+    "report_generation"
+  ],
+  "model_executor": {
+    "cli_tool": null,
+    "model": "",
+    "timeout_seconds": 900,
+    "mock_on_failure": false,
+    "show_progress": true,
+    "save_artifacts": true,
+    "artifact_root": "runs",
+    "capture_cli_transcript": true
+  },
+  "max_iterations": 20,
+  "ai_profile_output_file": "runs/ai_profile_detection.result.json",
+  "state_file": "runs/ai_asset_pipeline.state.json",
+  "resume_state": false,
+  "initial_assets": [],
+  "login_entry_discovery": {
+    "validate_provided_auth": true,
+    "request_timeout_seconds": 10,
+    "verify_tls": true,
+    "user_agent": "AI-Asset-Pipeline/AuthValidator"
+  },
+  "export_run_bundle": true
+}

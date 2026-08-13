@@ -1,30 +1,48 @@
 #!/usr/bin/env python3
 """
-Agentic Security Assessment Loop - 主入口
-演示如何使用核心组件运行一次 Agentic 安全评估。
+AI 资产发现与安全评估流水线入口。
+入口与核心业务代码统一位于 src 目录，本文件负责读取 JSON 配置并启动运行。
 """
 
+import argparse
 import json
 import secrets
 import time
-from typing import Any
+from pathlib import Path
 
-from models import (
+from ai_asset_pipeline.models import (
+    ASSET_DISCOVERY_STATUS_LABELS,
     AssetType,
     Checkpoint,
     EvidenceType,
     Severity,
     CoverageStatus,
     AssetStatus,
+    PipelineStage,
 )
-from schemas import AgenticLoopOutput, LoopContext
-from state import StateManager
-from loop_runner import AssessmentLoopRunner, Supervisor
-from real_executor import RealModelExecutor
+from ai_asset_pipeline.schemas import AssessmentConfig
+from ai_asset_pipeline.state import StateManager
+from ai_asset_pipeline.loop_runner import AssessmentLoopRunner, Supervisor
+from ai_asset_pipeline.real_executor import RealModelExecutor
+from ai_asset_pipeline.artifacts import (
+    SensitiveDataRedactor,
+    export_run_bundle,
+)
 
 
 def create_run_id() -> str:
     return f"run_{secrets.token_hex(4)}"
+
+
+def load_assessment_config(path: str) -> AssessmentConfig:
+    """从 JSON 文件加载全部运行配置，包括阶段选择和续跑设置。"""
+    config_path = Path(path)
+    if config_path.suffix.lower() != ".json":
+        raise ValueError("评估配置只支持 JSON 文件")
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("评估配置的 JSON 顶层必须是对象")
+    return AssessmentConfig(**raw)
 
 
 def init_checkpoint_catalog(
@@ -108,7 +126,7 @@ def init_checkpoint_catalog(
             name="越权访问测试",
             category="security",
             severity=Severity.CRITICAL,
-            description=f"使用 admin/123456 登录后，探测水平/垂直越权",
+            description="使用已授权账号登录后，探测水平/垂直越权",
             knowledge_refs=["agent_kb/kb_07_domain_behavior_chk.md"],
             test_method="构造不同用户上下文，尝试访问对方资源/管理功能",
             expected_evidence=[EvidenceType.REQUEST_RESPONSE],
@@ -291,43 +309,101 @@ def init_checkpoint_catalog(
     state.add_checkpoints(checkpoints)
 
 
-def generate_report_files(state: StateManager, run_id: str) -> None:
-    """生成 Markdown 和 JSON 报告。"""
-    report = state.build_report("Test Target", "agent_platform")
+def generate_ai_profile_output_file(
+    state: StateManager,
+    output_path: str,
+) -> None:
+    """写出 AI 画像阶段专属 JSON；顶层只包含固定 13 类资产结果。"""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = state.build_ai_profile_output().model_dump(mode="json")
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[*] AI profile result saved to: {path}")
 
-    # JSON 报告
+
+def generate_report_files(
+    state: StateManager,
+    run_id: str,
+    target_name: str = "Test Target",
+    target_type: str = "agent_platform",
+) -> None:
+    """生成包含五阶段与 13 类资产状态的 Markdown 和脱敏 JSON 报告。"""
+    report = state.build_report(target_name, target_type)
+
     json_path = f"report_{run_id}.json"
-    with open(json_path, "w") as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(report.model_dump(), f, indent=2, ensure_ascii=False)
     print(f"[*] JSON report saved to: {json_path}")
 
-    # Markdown 报告
+    stage_status_labels = {
+        "not_started": "未启动",
+        "in_progress": "执行中",
+        "completed": "已完成",
+        "failed": "执行失败",
+    }
+    asset_status_labels = {
+        status.value: label
+        for status, label in ASSET_DISCOVERY_STATUS_LABELS.items()
+    }
     md_path = f"report_{run_id}.md"
-    with open(md_path, "w") as f:
-        f.write(f"# AI 安全扫描报告\n\n")
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("# AI 安全扫描报告\n\n")
         f.write(f"**Run ID**: {run_id}\n\n")
         f.write(f"**目标**: {report.target_name} ({report.target_type})\n\n")
-        f.write(f"## 1. 执行摘要\n\n")
+        f.write("## 1. 执行摘要\n\n")
         f.write(f"- **AI 资产数量**: {len(report.asset_inventory)}\n")
+        f.write(f"- **资产类型发现完成数**: {sum(1 for item in report.asset_discovery if item.status.value == 'completed')}/13\n")
         f.write(f"- **检测点总数**: {len(report.coverage_items)}\n")
         f.write(f"- **已通过**: {sum(1 for c in report.coverage_items if c.status == CoverageStatus.PASS)}\n")
         f.write(f"- **已失败**: {sum(1 for c in report.coverage_items if c.status == CoverageStatus.FAIL)}\n")
-        f.write(f"- **未检测**: {sum(1 for c in report.coverage_items if c.status == CoverageStatus.NOT_TESTED)}\n")
         f.write(f"- **风险发现**: {len(report.findings)}\n\n")
 
-        f.write(f"## 2. AI 资产清单\n\n")
-        for a in report.asset_inventory:
-            f.write(f"- **{a.name}** ({a.asset_type.value}) - {a.status.value}\n")
+        f.write("## 2. 五阶段执行状态\n\n")
+        f.write("| 阶段 | 状态 | 说明 |\n")
+        f.write("|---|---|---|\n")
+        for stage in report.pipeline_stages:
+            notes = (stage.notes or "-").replace("|", "\\|").replace("\n", " ")
+            f.write(
+                f"| {stage.stage.value} | {stage_status_labels[stage.status.value]} | {notes} |\n"
+            )
 
-        f.write(f"\n## 3. 检测点覆盖情况\n\n")
-        for ci in report.coverage_items:
-            cp = state.get_checkpoint(ci.check_id)
-            cp_name = cp.name if cp else ci.check_id
-            f.write(f"- [{ci.status.value.upper()}] {ci.check_id}: {cp_name} (asset: {ci.asset_id})\n")
-            if ci.notes:
-                f.write(f"  - {ci.notes}\n")
+        f.write("\n## 3. AI 资产发现状态\n\n")
+        f.write("| 资产类型 | 检测状态 | 数量 | 资产名称 | 结果说明 | 失败原因 | 日志 |\n")
+        f.write("|---|---|---:|---|---|---|---|\n")
+        for item in report.asset_discovery:
+            names = ", ".join(asset.name for asset in item.assets) or "-"
+            names = names.replace("|", "\\|").replace("\n", " ")
+            notes = (item.notes or "-").replace("|", "\\|").replace("\n", " ")
+            failure_reason = (item.failure_reason or "-").replace("|", "\\|").replace("\n", " ")
+            logs = "；".join(item.logs) or "-"
+            logs = logs.replace("|", "\\|").replace("\n", " ")
+            f.write(
+                f"| {item.asset_type.value} | "
+                f"{asset_status_labels[item.status.value]} | {len(item.assets)} | "
+                f"{names} | {notes} | {failure_reason} | {logs} |\n"
+            )
 
-        f.write(f"\n## 4. 风险发现\n\n")
+        f.write("\n## 4. AI 资产清单\n\n")
+        for asset in report.asset_inventory:
+            f.write(
+                f"- **{asset.name}** ({asset.asset_type.value}) - {asset.status.value}\n"
+            )
+
+        f.write("\n## 5. 检测点覆盖情况\n\n")
+        for item in report.coverage_items:
+            checkpoint = state.get_checkpoint(item.check_id)
+            checkpoint_name = checkpoint.name if checkpoint else item.check_id
+            f.write(
+                f"- [{item.status.value.upper()}] {item.check_id}: "
+                f"{checkpoint_name} (asset: {item.asset_id})\n"
+            )
+            if item.notes:
+                f.write(f"  - {item.notes}\n")
+
+        f.write("\n## 6. 风险发现\n\n")
         for finding in report.findings:
             f.write(f"### {finding.finding_id}: {finding.title}\n\n")
             f.write(f"- **严重等级**: {finding.severity.value}\n")
@@ -341,45 +417,53 @@ def generate_report_files(state: StateManager, run_id: str) -> None:
 
 
 def main() -> None:
-    run_id = create_run_id()
-    target_id = f"target_{secrets.token_hex(4)}"
-    target_url = "http://192.168.112.167:11111/"
-    target_username = "admin"
-    target_password = "123456"
+    parser = argparse.ArgumentParser(description="五阶段 AI 安全评估流水线")
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="JSON 配置文件路径；执行阶段和续跑行为均由该文件指定",
+    )
+    args = parser.parse_args()
 
-    print(f"[*] Starting Agentic Security Assessment Run: {run_id}")
+    config = load_assessment_config(args.config)
+    selected_stages = config.enabled_stages
+    target_url = config.target_locator
+    target_username = str(config.auth.get("username", ""))
+    target_password = str(config.auth.get("password", ""))
+
+    should_resume = config.resume_state
+    if should_resume and Path(config.state_file).exists():
+        state = StateManager.load_snapshot(config.state_file)
+        run_id = state.run_id
+        target_id = state.target_id
+        print(f"[*] Resumed state: {config.state_file}")
+    else:
+        run_id = create_run_id()
+        target_id = f"target_{secrets.token_hex(4)}"
+        state = StateManager(run_id=run_id, target_id=target_id)
+
+    print(f"[*] Starting Run: {run_id}")
+    print(f"[*] Selected stages: {[stage.value for stage in selected_stages]}")
     print(f"[*] Target URL: {target_url}")
     print(f"[*] Target Auth: username={target_username}")
 
-    # 1. 初始化状态管理器
-    state = StateManager(run_id=run_id, target_id=target_id)
-
-    # 2. 初始化检测点目录（覆盖所有资产类型）
     init_checkpoint_catalog(state, target_url, target_username, target_password)
-    print(f"[*] Checkpoint catalog loaded: {len(state.get_all_checkpoints())} checkpoints")
+    print(f"[*] Checkpoint catalog loaded: {len(state.get_all_checkpoints())}")
 
-    # 3. 注册初始 AI 资产（用户输入：Web 目标 + API 目标）
-    initial_assets = [
+    initial_assets = config.initial_assets or [
         {
             "asset_type": AssetType.WEB,
             "name": "目标 Web 应用平台",
-            "description": f"位于 {target_url} 的 Web 管理平台，可能包含 AI Agent/Skill/MCP 等资产",
+            "description": f"位于 {target_url} 的 Web 管理平台",
             "source": "user_input",
             "confidence": 1.0,
-            "entrypoints": [
-                {
-                    "type": "web",
-                    "locator": target_url,
-                    "auth": {"type": "basic_or_form", "username": target_username, "password": target_password},
-                },
-            ],
-            "dependencies": [],
-            "linked_assets": [],
+            "entrypoints": [{
+                "type": "web",
+                "locator": target_url,
+                "auth": {"type": "form_or_api", "username": target_username},
+            }],
             "risk_tags": ["network_exposed", "authenticated_access"],
-            "profile": {
-                "url": target_url,
-                "username": target_username,
-            },
+            "profile": {"url": target_url, "username": target_username},
         },
         {
             "asset_type": AssetType.API,
@@ -387,74 +471,117 @@ def main() -> None:
             "description": f"与 {target_url} 关联的 API 接口集合",
             "source": "user_input",
             "confidence": 0.9,
-            "entrypoints": [
-                {"type": "api", "locator": target_url.rstrip("/"), "auth": {"username": target_username, "password": target_password}},
-            ],
+            "entrypoints": [{
+                "type": "api",
+                "locator": target_url.rstrip("/"),
+                "auth": {"username": target_username},
+            }],
             "linked_assets": ["目标 Web 应用平台"],
             "risk_tags": ["api_surface"],
-            "profile": {"base_url": target_url.rstrip("/"), "auth": {"username": target_username}},
+            "profile": {"base_url": target_url.rstrip("/")},
         },
     ]
 
-    from models import AssetClaim
+    from ai_asset_pipeline.models import AssetClaim
 
     for raw in initial_assets:
         claim = AssetClaim(**raw)
         asset = state.register_claim(claim)
-        # 为初始资产挂载检测点
-        applicable = state.get_checkpoints_for_asset_type(claim.asset_type)
-        for cp in applicable:
-            state.attach_checkpoint_to_asset(asset.asset_id, cp.check_id)
+        for checkpoint in state.get_checkpoints_for_asset_type(claim.asset_type):
+            state.attach_checkpoint_to_asset(asset.asset_id, checkpoint.check_id)
         state.update_asset_status(asset.asset_id, AssetStatus.CHECKPOINTS_ATTACHED)
 
-    print(f"[*] Initial assets registered: {len(state.get_all_assets())}")
-    total_coverage = len(state.get_all_coverage())
-    print(f"[*] Total coverage items: {total_coverage}")
+    # 延迟初始化模型执行器：登录信息预验证通过时不会启动或依赖模型 CLI。
+    executor_instance: RealModelExecutor | None = None
 
-    # 4. 创建真实模型执行器和 Loop Runner
-    real_executor = RealModelExecutor()
+    def execute_model(context):
+        nonlocal executor_instance
+        if executor_instance is None:
+            executor_instance = RealModelExecutor(
+                cli_tool=config.model_executor.cli_tool,
+                model=config.model_executor.model or None,
+                timeout_seconds=config.model_executor.timeout_seconds,
+                mock_on_failure=config.model_executor.mock_on_failure,
+                show_progress=config.model_executor.show_progress,
+                save_artifacts=config.model_executor.save_artifacts,
+                artifact_root=config.model_executor.artifact_root,
+                capture_cli_transcript=config.model_executor.capture_cli_transcript,
+            )
+        return executor_instance(context)
+
     supervisor = Supervisor(state)
     runner = AssessmentLoopRunner(
         run_id=run_id,
         target_id=target_id,
         state=state,
         supervisor=supervisor,
-        model_executor=real_executor,
+        model_executor=execute_model,
+        target_info={
+            "name": config.target_name,
+            "kind": config.target_kind,
+            "locator": target_url,
+            "auth": config.auth,
+        },
+        max_iterations=config.max_iterations,
+        enabled_stages=selected_stages,
+        state_file=config.state_file,
+        report_callback=lambda report_state, report_run_id: generate_report_files(
+            report_state,
+            report_run_id,
+            config.target_name,
+            config.target_kind,
+        ),
+        login_discovery_options=config.login_entry_discovery.model_dump(),
     )
 
-    # 5. 订阅事件（用于日志输出）
+    artifact_root = Path(config.model_executor.artifact_root)
+    run_artifact_dir = artifact_root / run_id
+    run_artifact_dir.mkdir(parents=True, exist_ok=True)
+    event_log_path = run_artifact_dir / "events.jsonl"
+    artifact_redactor = SensitiveDataRedactor.from_value(config.model_dump(mode="json"))
+
     def event_logger(event) -> None:
-        print(f"  [EVENT] {event.level.value} | {event.event_type.value} | {event.message}")
+        print(
+            f"  [EVENT] {event.level.value} | "
+            f"{event.event_type.value} | {event.message}"
+        )
+        safe_event = artifact_redactor.redact_value(event.model_dump(mode="json"))
+        with event_log_path.open("a", encoding="utf-8") as event_file:
+            event_file.write(json.dumps(safe_event, ensure_ascii=False) + "\n")
 
     state.subscribe_events(event_logger)
-
-    # 6. 运行 Agentic Loop
-    print(f"[*] Running Agentic Security Assessment Loop...")
     start_time = time.time()
     summary = runner.run()
+    if PipelineStage.AI_PROFILE_DETECTION in selected_stages:
+        generate_ai_profile_output_file(state, config.ai_profile_output_file)
     elapsed = time.time() - start_time
 
-    print(f"\n[*] Assessment completed in {elapsed:.1f}s ({summary['iterations']} iterations)")
+    print(f"\n[*] Run completed in {elapsed:.1f}s")
+    print(f"[*] Model iterations: {summary['iterations']}")
     print(f"[*] Assets: {summary['assets_count']}")
     print(f"[*] Coverage: {summary['coverage']}")
     print(f"[*] Findings: {summary['findings_count']}")
-    print(f"[*] Events: {summary['events_count']}")
-
-    # 7. 生成报告
-    generate_report_files(state, run_id)
-
-    # 8. 输出完整事件日志
-    print(f"\n[*] Complete event log:")
-    for evt in state.get_events():
-        print(f"  {evt.level.value} | {evt.event_type.value} | {evt.message}")
-
-    # 9. 输出 Findings 详情
-    print(f"\n[*] Findings:")
-    for f in state.get_all_findings():
-        print(f"  [{f.severity.value.upper()}] {f.finding_id}: {f.title}")
-        print(f"    - Asset: {f.asset_id}, Check: {f.check_id}")
-        print(f"    - Impact: {f.impact}")
-        print(f"    - Evidence: {f.evidence_ids}")
+    print(f"[*] State saved to: {config.state_file}")
+    if config.export_run_bundle:
+        extra_files: list[str] = []
+        if PipelineStage.AI_PROFILE_DETECTION in selected_stages:
+            extra_files.append(config.ai_profile_output_file)
+        if PipelineStage.REPORT_GENERATION in selected_stages:
+            extra_files.extend([
+                f"report_{run_id}.json",
+                f"report_{run_id}.md",
+            ])
+        bundle_path = export_run_bundle(
+            run_id=run_id,
+            artifact_root=config.model_executor.artifact_root,
+            state_file=config.state_file,
+            config_payload=config.model_dump(mode="json"),
+            extra_files=extra_files,
+        )
+        print(f"[*] Download bundle saved to: {bundle_path}")
+    print("[*] Pipeline stages:")
+    for stage in summary["pipeline_stages"]:
+        print(f"    - {stage['stage']}: {stage['status']}")
 
 
 if __name__ == "__main__":
